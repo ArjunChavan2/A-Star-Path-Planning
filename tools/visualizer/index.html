@@ -29,6 +29,7 @@
   h1 { font-size: 20px; margin: 0 0 4px; }
   .subtitle { color: var(--muted); font-size: 13px; margin-bottom: 18px; }
   .layout { display: flex; gap: 20px; align-items: flex-start; flex-wrap: wrap; }
+  .canvas-wrap { flex: 1 1 400px; min-width: 0; }  /* a long legend must not push the grid below the controls */
   .panel {
     background: var(--panel);
     border: 1px solid var(--border);
@@ -58,8 +59,8 @@
     font-size: 13px;
   }
   #mapLabel, #startGoalText, #resultText { font-size: 13px; }
-  #resultText.ok { color: var(--start); font-weight: 600; }
-  #resultText.fail { color: var(--goal); font-weight: 600; }
+  #resultText.ok, #mbotStatus.ok { color: var(--start); font-weight: 600; }
+  #resultText.fail, #mbotStatus.fail { color: var(--goal); font-weight: 600; }
   .legend { display: flex; flex-wrap: wrap; gap: 12px; margin: 10px 0; font-size: 12px; }
   .legend span { display: inline-flex; align-items: center; gap: 5px; }
   .swatch { width: 14px; height: 14px; border-radius: 3px; display: inline-block; border: 1px solid var(--border); }
@@ -105,6 +106,46 @@
       <summary class="hint" style="cursor:pointer;">Gateway log (last 80 lines)</summary>
       <pre id="gatewayLog" style="max-height:160px; overflow-y:auto; font-size:11px; background:#1c1c18; color:#d8d8cf; padding:8px; border-radius:6px; margin-top:6px;"></pre>
     </details>
+
+    <hr>
+
+    <h2>MBot Bridge (real robot)</h2>
+    <div class="field">
+      <label for="mbotHost">Robot IP or hostname</label>
+      <input type="text" id="mbotHost" placeholder="192.168.3.1 or mbot.local">
+    </div>
+    <div class="field">
+      <label for="mbotPort">Bridge port</label>
+      <input type="number" id="mbotPort" value="5005" min="1" max="65535">
+    </div>
+    <div class="field">
+      <label for="mbotRadius">Robot radius (m)</label>
+      <input type="number" id="mbotRadius" value="0.15" min="0" max="2" step="0.01">
+    </div>
+    <div class="field">
+      <label for="mbotDecay">Cost map fade (m, 0 = off)</label>
+      <input type="number" id="mbotDecay" value="0.30" min="0" max="2" step="0.05">
+    </div>
+    <div class="field">
+      <label for="mbotTol">Path tolerance (m): smaller = more waypoints, closer to the blue path (0 = fewest)</label>
+      <input type="number" id="mbotTol" value="0.10" min="0" max="2" step="0.05">
+    </div>
+    <div class="field">
+      <label for="mbotSpacing">Smooth path: waypoint every (m)</label>
+      <input type="number" id="mbotSpacing" value="0.60" min="0.05" max="2" step="0.05">
+    </div>
+    <div class="field">
+      <label for="mbotRoute">Waypoints sent</label>
+      <select id="mbotRoute"><option value="smooth">Smooth single path (all at once)</option><option value="steps">One waypoint at a time (saved mode)</option><option value="goal">Goal only (1 waypoint, if the straight line is clear)</option></select>
+    </div>
+    <div class="field">
+      <label class="mode-opt"><input type="checkbox" id="mbotLive" checked> Poll robot pose while driving (every 1 s)</label>
+    </div>
+    <button id="mbotConnect">Connect</button>
+    <button id="mbotGetMap" class="secondary">Load robot map</button>
+    <button id="mbotNavigate">Navigate to goal (B)</button>
+    <button id="mbotStop" class="secondary">Stop</button>
+    <div id="mbotStatus" class="hint">Not connected. Drives the real robot; keep it clear and be ready to stop it.</div>
 
     <hr>
 
@@ -167,21 +208,28 @@
     <div class="legend">
       <span><span class="swatch" style="background:var(--free)"></span>Free</span>
       <span><span class="swatch" style="background:var(--obstacle)"></span>Obstacle</span>
+      <span><span class="swatch" style="background:#d4d4c8"></span>Unknown (robot map; blocked)</span>
+      <span><span class="swatch" style="background:#d9b8b4"></span>Robot-radius padding (blocked)</span>
       <span><span class="swatch" style="background:var(--start)"></span>Start (A)</span>
       <span><span class="swatch" style="background:var(--goal)"></span>Goal (B)</span>
-      <span><span class="swatch" style="background:var(--path)"></span>Path</span>
+      <span><span class="swatch" style="background:var(--path)"></span>A* path (planned)</span>
+      <span><span class="swatch" style="background:#7b2cbf"></span>Waypoints sent (robot drives straight between)</span>
     </div>
     <canvas id="grid" width="400" height="300"></canvas>
-    <div class="hint">Cell (0,0) is bottom-left, matching the world-frame origin convention in map_store.py.</div>
+    <div class="hint">Cell (0,0) is bottom-left, matching the world-frame origin convention in map_store.py. x grows right, y up, θ counter-clockwise from +x (right-handed).</div>
   </div>
 </div>
 
 <script>
-const CELL_PX = 30;
+let VX0 = 0, VY0 = 0, VW = 0, VH = 0; // visible window of cells (big robot maps are cropped to the explored area)
+let CELL_PX = 30; // shrunk per map in draw() so large robot maps fit on screen
 let currentMap = null;
 let start = null;
 let goal = null;
 let lastPath = null;
+let driving = false;  // true while Navigate is tracking the drive
+let robotTrail = [];  // where the robot actually was, one point per pose reading since Navigate
+let lastWaypoints = null;  // what the robot is actually sent: it drives straight lines between these
 
 const canvas = document.getElementById('grid');
 const ctx = canvas.getContext('2d');
@@ -227,32 +275,49 @@ function draw() {
     return;
   }
   const { width, height } = currentMap.info;
-  canvas.width = width * CELL_PX;
-  canvas.height = height * CELL_PX;
+  VX0 = 0; VY0 = 0; VW = width; VH = height;
+  if (width * height > 10000) {  // zoom to the explored (non-unknown) area plus a margin
+    let x0 = width, y0 = height, x1 = -1, y1 = -1;
+    currentMap.data.forEach((c, i) => {
+      if (c === -1) return;
+      const x = i % width, y = (i - x) / width;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+    });
+    if (x1 >= 0) {
+      const m = 10;
+      VX0 = Math.max(0, x0 - m); VY0 = Math.max(0, y0 - m);
+      VW = Math.min(width, x1 + m + 1) - VX0; VH = Math.min(height, y1 + m + 1) - VY0;
+    }
+  }
+  CELL_PX = Math.max(2, Math.min(30, Math.floor(700 / Math.max(VW, VH))));
+  canvas.width = VW * CELL_PX;
+  canvas.height = VH * CELL_PX;
 
-  for (let cy = 0; cy < height; cy++) {
-    for (let cx = 0; cx < width; cx++) {
+  for (let cy = VY0; cy < VY0 + VH; cy++) {
+    for (let cx = VX0; cx < VX0 + VW; cx++) {
       const free = isFree(cx, cy);
-      const py = (height - 1 - cy) * CELL_PX;
-      ctx.fillStyle = free ? getVar('--free') : getVar('--obstacle');
-      ctx.fillRect(cx * CELL_PX, py, CELL_PX, CELL_PX);
-      ctx.strokeStyle = getVar('--grid-line');
-      ctx.strokeRect(cx * CELL_PX, py, CELL_PX, CELL_PX);
+      const py = (VH - 1 - (cy - VY0)) * CELL_PX;
+      ctx.fillStyle = free ? getVar('--free') : (occupancy(cx, cy) < 0 ? '#d4d4c8' : (occupancy(cx, cy) === 99 ? '#d9b8b4' : getVar('--obstacle')));
+      ctx.fillRect((cx - VX0) * CELL_PX, py, CELL_PX, CELL_PX);
+      if (CELL_PX >= 8) {
+        ctx.strokeStyle = getVar('--grid-line');
+        ctx.strokeRect((cx - VX0) * CELL_PX, py, CELL_PX, CELL_PX);
+      }
     }
   }
 
   if (lastPath && lastPath.length) {
     ctx.fillStyle = getVar('--path-fill');
     lastPath.forEach(([cx, cy]) => {
-      const py = (height - 1 - cy) * CELL_PX;
-      ctx.fillRect(cx * CELL_PX, py, CELL_PX, CELL_PX);
+      const py = (VH - 1 - (cy - VY0)) * CELL_PX;
+      ctx.fillRect((cx - VX0) * CELL_PX, py, CELL_PX, CELL_PX);
     });
     ctx.strokeStyle = getVar('--path');
     ctx.lineWidth = 3;
     ctx.beginPath();
     lastPath.forEach(([cx, cy], i) => {
-      const px = cx * CELL_PX + CELL_PX / 2;
-      const py = (height - 1 - cy) * CELL_PX + CELL_PX / 2;
+      const px = (cx - VX0) * CELL_PX + CELL_PX / 2;
+      const py = (VH - 1 - (cy - VY0)) * CELL_PX + CELL_PX / 2;
       if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
     });
     ctx.stroke();
@@ -260,6 +325,69 @@ function draw() {
 
   if (start) drawPin(start, getVar('--start'), 'A');
   if (goal) drawPin(goal, getVar('--goal'), 'B');
+  drawWaypoints();
+  drawTrail();
+  drawHeading();
+}
+
+// Robot heading: solid arrow from the robot's exact position along its current theta (map frame, x = 0,
+// counter-clockwise).
+function drawTrail() {
+  if (robotTrail.length < 1 || !currentMap) return;
+  const { resolution: res, origin } = currentMap.info;
+  const pt = (p) => [((p.x - origin.position.x) / res - VX0) * CELL_PX, (VH - ((p.y - origin.position.y) / res - VY0)) * CELL_PX];
+  ctx.save(); ctx.strokeStyle = '#d9730d'; ctx.fillStyle = '#d9730d'; ctx.lineWidth = 2;
+  ctx.beginPath(); robotTrail.forEach((p, i) => { const [x, y] = pt(p); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); ctx.stroke();
+  robotTrail.forEach((p) => { const [x, y] = pt(p); ctx.beginPath(); ctx.arc(x, y, 3, 0, 7); ctx.fill(); });
+  ctx.restore();
+}
+function drawWaypoints() {
+  if (!lastWaypoints || !currentMap) return;
+  const { resolution: res, origin } = currentMap.info;
+  const pts = lastWaypoints.map((w) => [((w.x - origin.position.x) / res - VX0) * CELL_PX,
+                                         (VH - ((w.y - origin.position.y) / res - VY0)) * CELL_PX]);
+  ctx.save();
+  ctx.strokeStyle = '#7b2cbf'; ctx.lineWidth = 3; ctx.setLineDash([8, 5]);
+  ctx.beginPath();
+  pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  ctx.stroke();
+  ctx.setLineDash([]);
+  pts.forEach(([x, y]) => { ctx.beginPath(); ctx.arc(x, y, 5, 0, 2 * Math.PI); ctx.fillStyle = '#7b2cbf'; ctx.fill(); ctx.strokeStyle = 'white'; ctx.lineWidth = 2; ctx.stroke(); });
+  ctx.restore();
+}
+
+let robotPose = null;
+const wrapAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+const fmtTheta = (t) => `${t.toFixed(2)} rad (${(t * 180 / Math.PI).toFixed(0)}°)`;
+
+function drawHeading() {
+  if (!robotPose || !currentMap) return;
+  const { resolution: res, origin } = currentMap.info;
+  const px = ((robotPose.x - origin.position.x) / res - VX0) * CELL_PX;
+  const py = (VH - ((robotPose.y - origin.position.y) / res - VY0)) * CELL_PX;
+  if (px < 0 || py < 0 || px > canvas.width || py > canvas.height) return;
+  const L = 48;
+  const arrow = (theta, color, dashed, label) => {
+    const tx = px + L * Math.cos(theta), ty = py - L * Math.sin(theta);
+    const ang = Math.atan2(ty - py, tx - px);
+    ctx.save();
+    ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 3;
+    ctx.setLineDash(dashed ? [6, 4] : []);
+    ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(tx, ty); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.moveTo(tx + 4 * Math.cos(ang), ty + 4 * Math.sin(ang));
+    ctx.lineTo(tx - 9 * Math.cos(ang - 0.45), ty - 9 * Math.sin(ang - 0.45));
+    ctx.lineTo(tx - 9 * Math.cos(ang + 0.45), ty - 9 * Math.sin(ang + 0.45));
+    ctx.closePath(); ctx.fill();
+    ctx.font = 'bold 12px sans-serif'; ctx.textBaseline = 'middle';
+    ctx.textAlign = Math.cos(theta) >= 0 ? 'left' : 'right';
+    const lx = tx + 10 * Math.cos(theta), ly = ty - 10 * Math.sin(theta);
+    ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.strokeText(label, lx, ly);
+    ctx.fillText(label, lx, ly);
+    ctx.restore();
+  };
+  arrow(robotPose.theta, '#d9730d', false, `θ = ${fmtTheta(robotPose.theta)}`);
 }
 
 function getVar(name) {
@@ -267,15 +395,14 @@ function getVar(name) {
 }
 
 function drawPin(cell, color, label) {
-  const { height } = currentMap.info;
-  const px = cell.x * CELL_PX + CELL_PX / 2;
-  const py = (height - 1 - cell.y) * CELL_PX + CELL_PX / 2;
+  const px = (cell.x - VX0) * CELL_PX + CELL_PX / 2;
+  const py = (VH - 1 - (cell.y - VY0)) * CELL_PX + CELL_PX / 2;
   ctx.beginPath();
-  ctx.arc(px, py, CELL_PX * 0.35, 0, Math.PI * 2);
+  ctx.arc(px, py, Math.max(CELL_PX * 0.35, 7), 0, Math.PI * 2);
   ctx.fillStyle = color;
   ctx.fill();
   ctx.fillStyle = 'white';
-  ctx.font = `bold ${Math.round(CELL_PX * 0.4)}px sans-serif`;
+  ctx.font = `bold ${Math.max(Math.round(CELL_PX * 0.4), 10)}px sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(label, px, py);
@@ -283,9 +410,9 @@ function drawPin(cell, color, label) {
 
 function cellFromEvent(e) {
   const rect = canvas.getBoundingClientRect();
-  const cx = Math.floor((e.clientX - rect.left) / CELL_PX);
+  const cx = VX0 + Math.floor((e.clientX - rect.left) / CELL_PX);
   const cyFromTop = Math.floor((e.clientY - rect.top) / CELL_PX);
-  const cy = currentMap.info.height - 1 - cyFromTop;
+  const cy = VY0 + VH - 1 - cyFromTop;
   return { x: cx, y: cy };
 }
 
@@ -386,7 +513,7 @@ async function loadMap(grid, label) {
     return;
   }
   currentMap = grid;
-  start = null; goal = null; lastPath = null;
+  start = null; goal = null; lastPath = null; lastWaypoints = null;
   document.getElementById('mapLabel').textContent =
     `${label} — ${grid.info.width}x${grid.info.height}, resolution=${grid.info.resolution}, origin=(${grid.info.origin.position.x}, ${grid.info.origin.position.y})`;
   document.getElementById('resultText').textContent = '';
@@ -541,6 +668,168 @@ document.querySelector('#gatewayLog').closest('details').addEventListener('toggl
   const body = await res.json();
   document.getElementById('gatewayLog').textContent = body.log || '(empty)';
 });
+
+// ---- MBot Bridge ----
+async function mbot(name, args) {
+  const res = await fetch('/api/mbot/' + name, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(args || {}),
+  });
+  const body = await res.json();
+  const sr = body.service_response;
+  logJSON('call_service /mbot/' + name, body.request || {}, sr || body);
+  const el = document.getElementById('mbotStatus');
+  if (!sr) { el.textContent = body.error || 'No response from gateway (is make run active?)'; el.className = 'hint fail'; return null; }
+  if (!sr.result) { el.textContent = 'Failed: ' + sr.status; el.className = 'hint fail'; return null; }
+  el.className = 'hint ok';
+  return sr.values;
+}
+
+function mbotRadius() { return parseFloat(document.getElementById('mbotRadius').value) || 0; }
+
+function showRobotPose(pose) {
+  if (!pose || !currentMap) return;
+  robotPose = pose;
+  if (driving) robotTrail.push({ x: pose.x, y: pose.y });
+  const [cx, cy] = worldToCell(pose.x, pose.y);
+  const c = { x: cx, y: cy };
+  if (cellInBounds(c)) { start = c; updateStatus(); }
+  draw();
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let navToken = 0;  // bumping it cancels any drive tracking loop in flight
+
+let pendingCall = null;  // the in-flight quiet robot call, so Stop can wait for it before sending its zero velocity
+
+async function quietMbot(name) {  // like mbot() but silent: for the polling loops
+  const call = (async () => {
+    try {
+      const res = await fetch('/api/mbot/' + name, { method: 'POST', body: '{}' });
+      return (await res.json()).service_response || null;
+    } catch (err) { return null; }
+  })();
+  pendingCall = call;
+  return call;
+}
+
+async function quietPose() {  // polling must not spam the wire log or the status line
+  try {
+    const sr = await quietMbot('get_pose');
+    return sr && sr.result ? sr.values.pose : null;
+  } catch (err) { return null; }
+}
+
+function setMbotStatus(text, cls) {
+  const el = document.getElementById('mbotStatus');
+  el.textContent = text; el.className = 'hint ' + (cls || 'ok');
+}
+
+document.getElementById('mbotConnect').addEventListener('click', async () => {
+  const v = await mbot('connect', {
+    host: document.getElementById('mbotHost').value.trim(),
+    port: parseInt(document.getElementById('mbotPort').value, 10),
+  });
+  if (v) {
+    document.getElementById('mbotStatus').textContent =
+      `Connected. Robot pose x=${v.pose.x.toFixed(2)} y=${v.pose.y.toFixed(2)} theta=${v.pose.theta.toFixed(2)}`;
+    showRobotPose(v.pose);
+  }
+});
+
+document.getElementById('mbotGetMap').addEventListener('click', async () => {
+  const v = await mbot('get_map', { radius: mbotRadius() });
+  if (!v) return;
+  // the gateway already published it on /map, so draw it without republishing
+  currentMap = v.map; start = null; goal = null; lastPath = null; lastWaypoints = null;
+  const i = v.map.info;
+  document.getElementById('mapLabel').textContent = `Robot SLAM map — ${i.width}x${i.height}, resolution=${i.resolution}, origin=(${i.origin.position.x}, ${i.origin.position.y})`;
+  const n = { free: 0, unknown: 0, occupied: 0, padding: 0 };
+  v.map.data.forEach((c) => { if (c === 0) n.free++; else if (c < 0) n.unknown++; else if (c === 99) n.padding++; else n.occupied++; });
+  document.getElementById('mbotStatus').textContent =
+    `Robot map loaded: ${i.width}x${i.height} cells, ${n.free} free, ${n.unknown} unknown, ${n.occupied} occupied, ${n.padding} robot-radius padding.` +
+    (n.free === 0 ? ' No free cells: the robot reports nothing explored yet (or every cell as unknown), so there is nothing to plan on.' : '');
+  updateStatus(); draw();
+  const p = await mbot('get_pose');
+  if (p) showRobotPose(p.pose);
+});
+
+document.getElementById('mbotNavigate').addEventListener('click', async () => {
+  if (!currentMap || !goal) { alert('Load the robot map, then set a Goal (B) on it first.'); return; }
+  const token = ++navToken;
+  const goalWorld = cellToWorld(goal.x, goal.y);
+
+  // plan from the robot's current pose and heading, then send the path
+  const steps = document.getElementById('mbotRoute').value === 'steps';
+  const v = await mbot('navigate', { goal: goalWorld, radius: mbotRadius(), decay: parseFloat(document.getElementById('mbotDecay').value) || 0,
+    tol: parseFloat(document.getElementById('mbotTol').value) || 0,
+    spacing: document.getElementById('mbotRoute').value === 'smooth' ? parseFloat(document.getElementById('mbotSpacing').value) || 0 : 0,
+    goal_only: document.getElementById('mbotRoute').value === 'goal', send: !steps });
+  if (!v || token !== navToken) return;
+  lastPath = v.plan.poses.map((p) => worldToCell(p.pose.position.x, p.pose.position.y));
+  lastWaypoints = [v.pose, ...v.waypoints];  // drawn from the robot; the robot's own spot is not sent
+  robotTrail = []; driving = true;
+  showRobotPose(v.pose);
+  const sent = `Path sent: ${v.waypoints.length} waypoints` +
+    (v.spacing ? ` spaced ${v.spacing.min.toFixed(2)}-${v.spacing.max.toFixed(2)} m` : '') + ', headings along the route.';
+
+  if (steps) {  // the controller ignores the route and heads for the goal, so feed it one waypoint at a time
+    robotTrail = []; driving = true;
+    for (let i = 0; i < v.waypoints.length; i++) {
+      const w = v.waypoints[i], last = i === v.waypoints.length - 1;
+      const label = `Waypoint ${i + 1}/${v.waypoints.length}`;
+      if (!(await mbot('send_waypoint', w)) || token !== navToken) { driving = false; return; }
+      const until = Date.now() + 30000;
+      let arrived = false;
+      while (token === navToken && Date.now() < until && !arrived) {
+        await sleep(500);
+        const p = await quietPose();
+        if (!p) continue;
+        showRobotPose(p);
+        const d = Math.hypot(p.x - w.x, p.y - w.y);
+        arrived = d < (last ? 0.1 : 0.15);
+        setMbotStatus(`${sent} ${label}: x=${p.x.toFixed(2)} y=${p.y.toFixed(2)} θ = ${fmtTheta(p.theta)}, ${d.toFixed(2)} m to it.`);
+      }
+      if (token !== navToken) { driving = false; return; }
+      if (!arrived) {
+        driving = false; await mbot('stop');
+        setMbotStatus(`${label} not reached in 30 s: stopped.`, 'fail');
+        return;
+      }
+    }
+    driving = false;
+    setMbotStatus(`${sent} Reached the goal, one waypoint at a time.`, 'ok');
+    return;
+  }
+
+  // 3) follow the pose while the robot executes; there is no acknowledgement, so this is the only feedback
+  if (!document.getElementById('mbotLive').checked) {  // diagnostic: no traffic to the robot while it drives
+    driving = false;
+    setMbotStatus(`${sent} Live pose polling is off: watch the robot. Press Stop to halt it.`);
+    return;
+  }
+  const until = Date.now() + 90000;
+  while (token === navToken && Date.now() < until) {
+    await sleep(1000);
+    const p = await quietPose();
+    if (!p) continue;
+    showRobotPose(p);
+    const dist = Math.hypot(p.x - goalWorld.x, p.y - goalWorld.y);
+    setMbotStatus(`${sent} Driving: x=${p.x.toFixed(2)} y=${p.y.toFixed(2)} θ = ${fmtTheta(p.theta)}, ${dist.toFixed(2)} m to goal.`);
+    if (dist < 0.1) { setMbotStatus(`${sent} Reached the goal (within 0.1 m), θ = ${fmtTheta(p.theta)}.`); break; }
+  }
+  driving = false;
+});
+
+document.getElementById('mbotStop').addEventListener('click', async () => {
+  navToken++;  // also cancels the drive tracking
+  if (pendingCall) await pendingCall;  // a turn command still in flight must land before our zero velocity does
+  if (await mbot('stop')) document.getElementById('mbotStatus').textContent = 'Zero velocity sent.';
+});
+
+fetch('/api/mbot_defaults').then((r) => r.json()).then((d) => {
+  if (d.host) document.getElementById('mbotHost').value = d.host;
+  if (d.port) document.getElementById('mbotPort').value = d.port;
+}).catch(() => {});
 
 refreshGatewayStatus();
 setInterval(refreshGatewayStatus, 4000);

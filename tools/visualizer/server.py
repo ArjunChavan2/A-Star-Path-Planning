@@ -37,6 +37,8 @@ STATIC_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(os.path.dirname(STATIC_DIR))
 GATEWAY_LOG_PATH = os.path.join(STATIC_DIR, "gateway.log")
 
+MBOT_SERVICES = {"connect", "get_pose", "get_map", "navigate", "send_waypoint", "stop"}
+
 _gateway_proc: subprocess.Popen | None = None
 
 
@@ -198,6 +200,9 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as exc:
                 self._send_json(404, {"error": str(exc)})
             return
+        if self.path == "/api/mbot_defaults":  # pre-filled by launch_mbot_docker.bash
+            self._send_json(200, {"host": os.environ.get("MBOT_HOST", ""), "port": os.environ.get("MBOT_PORT", "5005")})
+            return
         if self.path == "/api/gateway_status":
             self._send_json(200, {"listening": _port_is_open()})
             return
@@ -224,6 +229,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._handle_heap_call("/heap_sort", "numbers", payload)
             elif self.path == "/api/heapify":
                 self._handle_heap_call("/heapify", "values", payload)
+            elif self.path.startswith("/api/mbot/") and self.path[len("/api/mbot/"):] in MBOT_SERVICES:
+                self._handle_mbot(self.path[len("/api/mbot/"):], payload)
             elif self.path == "/api/restart_gateway":
                 self._handle_restart_gateway()
             else:
@@ -276,6 +283,16 @@ class Handler(BaseHTTPRequestHandler):
             (m for m in responses if m.get("op") == "service_response" and m.get("id") == req_id), None
         )
         self._send_json(200, {"request": request, "responses": responses, "service_response": service_response})
+
+    def _handle_mbot(self, name: str, payload: dict) -> None:
+        """Forward to the gateway's /mbot/<name> service (src/mbot_bridge.py); the robot call happens there."""
+        req_id = f"viz-mbot-{name}"
+        request = {"op": "call_service", "id": req_id, "service": f"/mbot/{name}", "args": payload}
+        responses = _send_gateway_request([request], expect_id=req_id, timeout=20.0)  # navigate = 3 robot calls
+        service_response = next(
+            (m for m in responses if m.get("op") == "service_response" and m.get("id") == req_id), None
+        )
+        self._send_json(200, {"request": request, "service_response": service_response})
 
     def _handle_restart_gateway(self) -> None:
         try:
