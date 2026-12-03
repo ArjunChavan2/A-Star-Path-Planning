@@ -63,6 +63,7 @@ Data flow, `/map` publish to `/path` publish:
 - `src/map_store.py` — stores the current grid; bounds, free/blocked, and world/cell conversions.
 - `src/map_node.py` — subscribes to `/map`, validates, and feeds `map_store.py`.
 - `src/astar.py` — A* over `map_store.py`, returning grid cells from start to goal.
+- `src/mbot_bridge.py` — MBot Bridge websocket client (stdlib) and the `/mbot/*` services; see "Driving a real MBot".
 - `src/plan_path_service.py` — registers `/plan_path`, converts cells to poses, publishes `/path`.
 - `tools/map_to_rosbridge.py` — starter-kit client used by `make map` (`--host`, `--port` options).
 - `tools/visualizer/` — local debugging UI, not graded (see below).
@@ -101,6 +102,76 @@ Full grader rules and the failures behind them: `spec/submission_layout.md`.
 ## Status
 
 Complete. Scored 100% on the autograder (2026-10-27).
+
+## Driving a real MBot (MBot Bridge)
+
+The gateway can navigate a real MBot Omni through its MBot Bridge (websocket, JSON frames, default
+`ws://<robot>:5005`). The bridge spec is `mbot_websocket_spec.md` in the course Drive folder (not copied into this repo). The
+planner never touches LCM or ROS: it reads `SLAM_MAP` and `SLAM_POSE`, plans with the same A*, and
+publishes the result as a `path2D_t` on `CONTROLLER_PATH`, which the robot's onboard controller follows.
+
+Prerequisites: the MBot Bridge server is running on the robot, SLAM is running (otherwise the bridge
+answers `No data on channel`), and this computer can reach the robot's bridge port.
+
+```
+./launch_mbot_docker.bash [ROBOT_HOST [BRIDGE_PORT]]   # e.g. ./launch_mbot_docker.bash 192.168.3.1 5005
+```
+
+The script runs `make build`, starts `make run` (gateway on 9095) in the background, warns if the
+robot's port is unreachable, and runs the visualizer in the foreground. Ctrl-C stops both. Open
+http://127.0.0.1:8800 and use the **MBot Bridge** panel:
+
+1. Enter the robot's IP address or domain name and the bridge port, then **Connect**. This reads
+   `SLAM_POSE` to prove the bridge answers, and shows the robot's pose (pin A).
+2. **Load robot map** fetches `SLAM_MAP` and publishes it on `/map`. Free cells become free, occupied
+   cells obstacles, and unknown cells are treated as obstacles, so the planner never routes through
+   unseen space.
+   Free cells within the **Robot radius** (meters, default 0.15 in the form) of an obstacle or unknown
+   cell are padded, drawn pinkish, and also blocked, so the planned path keeps the robot's body clear
+   of walls. Padding around the robot's current position is lifted so it can still plan when standing
+   near a wall. Measure your robot's radius and set it; 0.15 m is a guess, not a spec value.
+3. Switch Click mode to "Set goal (B)" and click a free cell.
+4. **Navigate to goal (B)** does not turn the robot first. It fetches a fresh pose and map, then plans
+   from the robot's actual position on a **cost map**: beyond the padding, cost fades out over **Cost map
+   fade** meters (default 0.30), so the route keeps to the middle of free space instead of hugging the
+   red edge. This search is the bridge's own (8-connected, cost-weighted); the graded `astar.py` and
+   `/plan_path` stay unit-cost, and a fade of 0 uses them. The path is shortened to the waypoints where the route must turn
+   (a shortcut must stay 10 cm outside the padding), and publishes it. The robot's own position is
+   not sent as a waypoint (the controller dithers on a waypoint it already stands on); each waypoint's
+   theta is its direction of travel. The heading arrow shows the robot's theta live.
+   The default **Smooth single path** rounds the corners and puts a waypoint every 0.6 m along the planned
+   path (field "Smooth path: waypoint every"), then sends it all at once with each waypoint's theta along the
+   path; a rounded corner that would leave clear space is left sharp. The older **One waypoint at a time**
+   mode (kept, selectable): it publishes the next
+   waypoint only once the robot is within 15 cm of the current one (10 cm for the goal), because the
+   real controller ignored a multi-waypoint route and drove straight through an obstacle. This needs the
+   pose polling; "Full route in one path" sends everything at once. **Path tolerance** (default 0.10 m) sets how far the waypoints may stray from the planned path: smaller
+   means more waypoints that hug the blue path, 0 means the fewest corners. A shortcut is never taken
+   through the padding. Two switches help track down a robot that jitters while driving: untick **Poll robot pose while
+   driving** (no traffic to the robot during the drive), or set **Waypoints sent** to "Goal only" (one
+   waypoint, sent only when the straight line to the goal is clear of padded obstacles). The grid
+   draws x to the right and y up with θ counter-clockwise from +x (right-handed), the map frame.
+5. **Stop** publishes zero velocity on `MBOT_VEL_CMD`. Whether that cancels a path already in progress
+   is unverified in the spec, so keep the robot's own stop at hand.
+
+The same operations are plain services on the gateway (port 9095), so any client can use them:
+
+| Service | Args | Result |
+|---|---|---|
+| `/mbot/connect` | `{host, port}` | `{pose}`; remembers the bridge for the calls below |
+| `/mbot/get_pose` | `{}` | `{pose: {x, y, theta}}` |
+| `/mbot/get_map` | `{radius?}` | `{map}`; also published on `/map`; `radius` = robot radius in meters (default 0) |
+| `/mbot/navigate` | `{goal: {x, y}, radius?, decay?}` | `{plan, waypoints, pose, spacing}`; same `radius` padding; `decay` = cost fade in meters (default 0.30, 0 = plain A*) |
+| `/mbot/send_waypoint` | `{x, y, theta?}` | `{}`; publishes a one-waypoint path (navigate with `send: false` only plans) |
+| `/mbot/stop` | `{}` | `{}` |
+
+Failures come back as `result: false` with the reason in `status` (cannot connect, bridge `error`
+replies, not connected, no path). Robot calls block the gateway for up to 5 s each, which is fine for
+one operator. Limits: the spec leaves open whether map cell coordinates are corners or centers; this
+code uses centers (at most half a cell, 2.5 cm at 0.05 m/cell). The int8 cell convention (negative
+free, 0 unknown, positive occupied) is the spec's "usual" one and has not been checked against a real
+robot. `tests/test_mbot_bridge.py` covers the client against a fake bridge; nothing here has been run
+on a real robot yet.
 
 ## Debugging tools
 
