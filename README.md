@@ -173,6 +173,32 @@ free, 0 unknown, positive occupied) is the spec's "usual" one and has not been c
 robot. `tests/test_mbot_bridge.py` covers the client against a fake bridge; nothing here has been run
 on a real robot yet.
 
+### Behavior-tree navigation (replans and recovers)
+
+Pick **Behavior tree** under *Waypoints sent* and press Navigate. The runtime (`src/mbot_nav.py`) then drives the
+robot itself and the page only shows what it reports: the current path, the one waypoint it is steering for
+(about 0.5 m ahead), plans, recoveries and the last event. Each half-second it ticks this tree:
+
+```
+Fallback
+|- at_goal                    within 0.10 m of the goal -> done
+|- Sequence
+|  |- Fallback(plan_ok, replan)   path still clear on the freshly fetched SLAM_MAP? else cost-map A*
+|  |                              at the robot radius, then 75 % and 50 % of it
+|  |- progressing                 moved >= 5 cm in the last 6 s
+|  `- follow                      send one waypoint ahead on the path
+`- recover                      stop, back up 10 cm, mark the cell ahead as blocked, fetch the map, replan
+```
+
+- **New obstacles:** the bridge has no lidar channel, so these are changes in `SLAM_MAP`, which is re-read every 2 s.
+- **Walls the map never shows:** found when the robot stops moving; the spot ahead is blocked by hand and the route
+  goes around it. After 3 recoveries, or 3 failed plans on fresh maps, it gives up and says why. Stop ends it at once.
+- **Services:** `/mbot/nav_start {host, port, goal, radius?, decay?, lookahead?, backup_m?}`, `/mbot/nav_status`, `/mbot/nav_stop`.
+- **Not verified on a robot:** whether the backing-up velocity command overrides the controller's path (set
+  `backup_m` to 0 to skip it), and how the controller copes with a waypoint that moves every few seconds.
+- **Tests:** `tests/test_mbot_nav.py` runs the tree on a simulated robot (clear map, a wall appearing on the map, a
+  wall missing from the map, an unreachable goal, a robot that never moves, operator stop).
+
 ## Debugging tools
 
 `tools/visualizer/` is a browser UI that talks to the real gateway (browsers cannot open raw TCP
