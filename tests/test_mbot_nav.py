@@ -10,7 +10,9 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from mbot_nav import Navigator  # noqa: E402
+from mbot_bridge import BridgeError  # noqa: E402
+from mbot_nav import Navigator, parse_port, register  # noqa: E402
+from registry import Registry  # noqa: E402
 
 RES, N, ORIGIN = 0.05, 160, -2.0  # an 8 m x 8 m map centered on the start
 
@@ -149,6 +151,25 @@ class NavTest(unittest.TestCase):
         self.assertLess(time.monotonic() - t, 0.5)
         release.set()
         worker.join()
+
+    def test_parse_port(self):
+        for bad in (True, 0, 70000, "abc", -5, 1.5):
+            with self.assertRaises(BridgeError, msg=repr(bad)):
+                parse_port(bad)
+        self.assertEqual(parse_port(5005), 5005)
+        self.assertEqual(parse_port("5005"), 5005)
+
+    def test_nav_services_validate_without_touching_a_robot(self):
+        reg = Registry()
+        register(reg)
+        self.assertEqual(reg.call_service_sync("/mbot/nav_status", {}), (True, {"state": "idle"}, ""))
+        self.assertTrue(reg.call_service_sync("/mbot/nav_stop", {})[0])
+        good = {"host": "127.0.0.1", "port": 5005, "goal": {"x": 1, "y": 0}}
+        for bad in ({"host": "a b"}, {"host": ""}, {"port": 0}, {"port": "abc"}, {"goal": {"x": "n"}},
+                    {"goal": None}, {"radius": 99}, {"radius": float("nan")}):
+            ok, _, status = reg.call_service_sync("/mbot/nav_start", {**good, **bad})
+            self.assertFalse(ok, bad)
+            self.assertTrue(status, bad)
 
 
 if __name__ == "__main__":
