@@ -107,7 +107,7 @@ class Navigator:
         self.sent: tuple[float, float, float] | None = None  # x, y, time
         self.blocked: list[tuple[float, float]] = []
         self.history: deque = deque()
-        self.follow_since = -math.inf
+        self.follow_since: float | None = None  # when the current stretch of driving began
         self.checked_map = -math.inf
         self.plan_failed_map = -math.inf
         self.recoveries = self.replans = self.noplan = 0
@@ -210,10 +210,9 @@ class Navigator:
 
     def progressing(self) -> str:
         now = self.clock()
-        if now - self.follow_since < self.stuck_s:
-            return SUCCESS
-        if self.follow_since == -math.inf:
+        if self.follow_since is None:
             self.follow_since = now
+        if now - self.follow_since < self.stuck_s:  # too soon to say
             return SUCCESS
         moved = max(math.dist((x, y), (self.pose["x"], self.pose["y"])) for t, x, y in self.history if now - t <= self.stuck_s)
         if moved >= self.stuck_move:
@@ -259,7 +258,7 @@ class Navigator:
         if self.backup_m > 0:
             self.io.back_up(self.backup_m)
         self.path, self.map_t, self.plan_failed_map = None, -math.inf, -math.inf  # fetch a fresh map, replan
-        self.follow_since = -math.inf
+        self.follow_since = None
         self.history.clear()
         return RUNNING
 
@@ -312,6 +311,14 @@ class Navigator:
                     "recoveries": self.recoveries, "tree": dict(self.tree), "events": list(self.events[-30:])}
 
 
+def parse_port(value: Any) -> int:
+    if isinstance(value, str) and value.isdigit():
+        value = int(value)
+    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 65535:
+        raise BridgeError("invalid port")
+    return value
+
+
 def register(registry: Registry) -> None:
     current: dict[str, Any] = {}
 
@@ -332,9 +339,7 @@ def register(registry: Registry) -> None:
             host, port = args.get("host"), args.get("port", mbot_bridge.DEFAULT_PORT)
             if not isinstance(host, str) or not host.strip() or any(c in host for c in " /\\\r\n"):
                 raise BridgeError("invalid host")
-            port = int(port) if isinstance(port, (int, str)) and not isinstance(port, bool) and str(port).isdigit() else 0
-            if not 1 <= port <= 65535:
-                raise BridgeError("invalid port")
+            port = parse_port(port)
             goal = mbot_bridge._xy(args.get("goal"))
             if goal is None:
                 raise BridgeError("malformed goal")
