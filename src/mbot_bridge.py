@@ -143,7 +143,7 @@ def _request(host: str, port: int, channel: str, dtype: str) -> dict:
     return reply["data"]
 
 
-def _publish(host: str, port: int, channel: str, dtype: str, data: dict) -> None:
+def publish(host: str, port: int, channel: str, dtype: str, data: dict) -> None:
     ws = _WebSocket(host, port)  # no ack exists for publish; a clean send is all we can know
     try:
         ws.send_json({"type": "publish", "channel": channel, "dtype": dtype, "data": data})
@@ -426,14 +426,14 @@ def poses_to_waypoints(poses: list[dict], grid: dict | None = None, start: dict 
 
 
 def send_path(host: str, port: int, waypoints: list[dict]) -> None:
-    _publish(host, port, "CONTROLLER_PATH", "path2D_t", {"path_length": len(waypoints), "path": waypoints})
+    publish(host, port, "CONTROLLER_PATH", "path2D_t", {"path_length": len(waypoints), "path": waypoints})
 
 
 def stop(host: str, port: int) -> None:
-    _publish(host, port, "MBOT_VEL_CMD", "twist2D_t", {"vx": 0, "vy": 0, "wz": 0})
+    publish(host, port, "MBOT_VEL_CMD", "twist2D_t", {"vx": 0, "vy": 0, "wz": 0})
 
 
-def _xy(value: Any) -> tuple[float, float] | None:
+def parse_xy(value: Any) -> tuple[float, float] | None:
     try:
         x, y = float(value["x"]), float(value["y"])
     except (KeyError, TypeError, ValueError):
@@ -489,7 +489,7 @@ def register(registry: Registry) -> None:
         return {"map": grid}
 
     def navigate(args: dict) -> dict:
-        goal = _xy(args.get("goal"))
+        goal = parse_xy(args.get("goal"))
         if goal is None:
             raise BridgeError("malformed goal")
         radius = radius_of(args)
@@ -542,7 +542,7 @@ def register(registry: Registry) -> None:
         return {"plan": values["plan"], "waypoints": waypoints, "pose": pose, "spacing": spacing}
 
     def send_waypoint(args: dict) -> dict:
-        xy = _xy(args)
+        xy = parse_xy(args)
         try:
             theta = float(args.get("theta", 0.0))
         except (TypeError, ValueError):

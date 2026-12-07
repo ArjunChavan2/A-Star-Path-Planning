@@ -78,7 +78,7 @@ class BridgeIo:
         # UNVERIFIED on the real robot: whether a velocity command overrides the controller's path.
         speed = 0.10
         for _ in range(int(meters / speed * 10)):
-            mbot_bridge._publish(self.host, self.port, "MBOT_VEL_CMD", "twist2D_t", {"vx": -speed, "vy": 0, "wz": 0})
+            mbot_bridge.publish(self.host, self.port, "MBOT_VEL_CMD", "twist2D_t", {"vx": -speed, "vy": 0, "wz": 0})
             time.sleep(0.1)
         self.stop()
 
@@ -353,7 +353,7 @@ def register(registry: Registry) -> None:
             if not isinstance(host, str) or not host.strip() or any(c in host for c in " /\\\r\n"):
                 raise BridgeError("invalid host")
             port = parse_port(port)
-            goal = mbot_bridge._xy(args.get("goal"))
+            goal = mbot_bridge.parse_xy(args.get("goal"))
             if goal is None:
                 raise BridgeError("malformed goal")
             nav = Navigator(BridgeIo(host.strip(), port), goal, radius=number(args, "radius", 0.15, 0.0, 2.0),
