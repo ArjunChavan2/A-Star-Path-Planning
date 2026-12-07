@@ -290,6 +290,10 @@ class Navigator:
                     self.log(f"bridge error: {exc}")
                     if fails >= 3:
                         self._finish("failed", "lost contact with the robot")
+            except Exception as exc:  # a bug must not leave the robot driving with state "running"
+                with self.lock:
+                    self.log(f"internal error: {exc!r}")
+                    self._finish("failed", f"internal error: {exc!r}")
             with self.lock:
                 if self.state == "running" and self.clock() - self.t0 > self.timeout_s:
                     self._finish("failed", f"timed out after {self.timeout_s:.0f} s")
@@ -300,7 +304,7 @@ class Navigator:
                 self._finish("stopped", "stopped by the operator")
         try:
             self.io.stop()
-        except BridgeError:
+        except Exception:  # best effort: the run is over either way
             pass
 
     def status(self) -> dict:

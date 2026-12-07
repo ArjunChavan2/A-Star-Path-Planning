@@ -122,6 +122,18 @@ class NavTest(unittest.TestCase):
         nav.run()
         self.assertEqual(nav.state, "stopped")
 
+    def test_unexpected_error_fails_the_run_and_stops_the_robot(self):
+        class Broken(Sim):
+            def get_raw_grid(self):
+                raise ValueError("boom")
+        sim = Broken(empty())
+        stops = []
+        sim.stop = lambda: stops.append(1)
+        nav = run(sim, (2.5, 0.0))
+        self.assertEqual(nav.state, "failed")
+        self.assertIn("internal error", nav.message)
+        self.assertTrue(stops)
+
 
 if __name__ == "__main__":
     unittest.main()
