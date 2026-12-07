@@ -37,7 +37,7 @@ STATIC_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(os.path.dirname(STATIC_DIR))
 GATEWAY_LOG_PATH = os.path.join(STATIC_DIR, "gateway.log")
 
-MBOT_SERVICES = {"connect", "get_pose", "get_map", "navigate", "send_waypoint", "stop"}
+MBOT_SERVICES = {"connect", "get_pose", "get_map", "navigate", "send_waypoint", "stop", "nav_start", "nav_status", "nav_stop"}
 
 _gateway_proc: subprocess.Popen | None = None
 

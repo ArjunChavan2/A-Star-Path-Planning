@@ -136,7 +136,7 @@
     </div>
     <div class="field">
       <label for="mbotRoute">Waypoints sent</label>
-      <select id="mbotRoute"><option value="smooth">Smooth single path (all at once)</option><option value="steps">One waypoint at a time (saved mode)</option><option value="goal">Goal only (1 waypoint, if the straight line is clear)</option></select>
+      <select id="mbotRoute"><option value="smooth">Smooth single path (all at once)</option><option value="steps">One waypoint at a time (saved mode)</option><option value="bt">Behavior tree (replans on map changes, recovers when stuck)</option><option value="goal">Goal only (1 waypoint, if the straight line is clear)</option></select>
     </div>
     <div class="field">
       <label class="mode-opt"><input type="checkbox" id="mbotLive" checked> Poll robot pose while driving (every 1 s)</label>
@@ -758,6 +758,28 @@ document.getElementById('mbotNavigate').addEventListener('click', async () => {
   const token = ++navToken;
   const goalWorld = cellToWorld(goal.x, goal.y);
 
+  if (document.getElementById('mbotRoute').value === 'bt') {  // the runtime drives; the page only shows what it reports
+    const started = await mbot('nav_start', { host: document.getElementById('mbotHost').value.trim(),
+      port: parseInt(document.getElementById('mbotPort').value, 10), goal: goalWorld, radius: mbotRadius(),
+      decay: parseFloat(document.getElementById('mbotDecay').value) || 0 });
+    if (!started) return;
+    robotTrail = []; driving = true;
+    while (token === navToken) {
+      await sleep(1000);
+      const r = await mbot('nav_status');
+      if (!r || token !== navToken) break;
+      if (r.path && r.path.length) lastPath = r.path.map(([x, y]) => worldToCell(x, y));
+      lastWaypoints = r.pose && r.carrot ? [r.pose, { x: r.carrot[0], y: r.carrot[1] }] : null;
+      if (r.pose) showRobotPose(r.pose);
+      const last = (r.events || []).slice(-1)[0] || '';
+      setMbotStatus(`Behavior tree ${r.state}: ${r.replans} plans, ${r.recoveries} recoveries. ${r.message || last}`,
+        r.state === 'failed' ? 'fail' : r.state === 'succeeded' ? 'ok' : undefined);
+      if (r.state !== 'running') break;
+    }
+    driving = false;
+    return;
+  }
+
   // plan from the robot's current pose and heading, then send the path
   const steps = document.getElementById('mbotRoute').value === 'steps';
   const v = await mbot('navigate', { goal: goalWorld, radius: mbotRadius(), decay: parseFloat(document.getElementById('mbotDecay').value) || 0,
@@ -823,6 +845,7 @@ document.getElementById('mbotNavigate').addEventListener('click', async () => {
 document.getElementById('mbotStop').addEventListener('click', async () => {
   navToken++;  // also cancels the drive tracking
   if (pendingCall) await pendingCall;  // a turn command still in flight must land before our zero velocity does
+  await mbot('nav_stop');  // ends a behavior-tree run; harmless when none is running
   if (await mbot('stop')) document.getElementById('mbotStatus').textContent = 'Zero velocity sent.';
 });
 

@@ -12,6 +12,7 @@ import signal
 import heap_service
 import map_node
 import mbot_bridge
+import mbot_nav
 import plan_path_service
 from gateway import Gateway, log
 from map_store import MapStore
@@ -26,6 +27,7 @@ async def run() -> None:
     map_node.register(registry, map_store)
     plan_path_service.register(registry, map_store)
     mbot_bridge.register(registry)
+    mbot_nav.register(registry)
 
     gateway = Gateway(registry)
     await gateway.start()
