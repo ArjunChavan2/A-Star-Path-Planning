@@ -114,6 +114,7 @@ class Navigator:
         self.events: list[str] = []
         self.tree: dict[str, str] = {}
         self.t0 = clock()
+        self._snapshot()
         node = self._node
         self.root = fallback(
             node("at_goal", self.at_goal),
@@ -265,15 +266,18 @@ class Navigator:
     # -- running ------------------------------------------------------------------------------------------
 
     def tick(self) -> None:
+        pose = self.io.get_pose()  # robot I/O first, outside the lock (each call can block for seconds)
+        now = self.clock()
+        raw = self.io.get_raw_grid() if self.raw is None or now - self.map_t >= self.map_every else None
         with self.lock:
-            self.pose = self.io.get_pose()
-            now = self.clock()
-            if self.raw is None or now - self.map_t >= self.map_every:
-                self.raw, self.map_t = self.io.get_raw_grid(), now
+            self.pose = pose
+            if raw is not None:
+                self.raw, self.map_t = raw, now
             self.history.append((now, self.pose["x"], self.pose["y"]))
             while self.history and now - self.history[0][0] > self.stuck_s * 2:
                 self.history.popleft()
-            self.root()
+            self.root()  # shortcut: leaves still send waypoints / stop / back up under the lock; status() reads a snapshot, so that cannot freeze it
+            self._snapshot()
 
     def request_stop(self) -> None:
         self._stop.set()
@@ -297,19 +301,24 @@ class Navigator:
             with self.lock:
                 if self.state == "running" and self.clock() - self.t0 > self.timeout_s:
                     self._finish("failed", f"timed out after {self.timeout_s:.0f} s")
+                self._snapshot()
             if self.state == "running":
                 self.sleep(self.period)
         with self.lock:
             if self.state == "running":
                 self._finish("stopped", "stopped by the operator")
+            self._snapshot()
         try:
             self.io.stop()
         except Exception:  # best effort: the run is over either way
             pass
 
     def status(self) -> dict:
+        return self._snap  # never takes the lock: the tick thread swaps in a fresh dict
+
+    def _snapshot(self) -> None:
         with self.lock:
-            return {"state": self.state, "message": self.message, "pose": self.pose, "goal": list(self.goal),
+            self._snap = {"state": self.state, "message": self.message, "pose": self.pose, "goal": list(self.goal),
                     "path": [list(p) for p in self.path or []], "carrot": self.carrot and list(self.carrot),
                     "blocked": [list(b) for b in self.blocked], "replans": self.replans,
                     "recoveries": self.recoveries, "tree": dict(self.tree), "events": list(self.events[-30:])}

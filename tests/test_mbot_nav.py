@@ -4,6 +4,8 @@ from __future__ import annotations
 import math
 import os
 import sys
+import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
@@ -133,6 +135,20 @@ class NavTest(unittest.TestCase):
         self.assertEqual(nav.state, "failed")
         self.assertIn("internal error", nav.message)
         self.assertTrue(stops)
+
+    def test_status_does_not_wait_for_a_stalled_robot(self):
+        release = threading.Event()
+        sim = Sim(empty())
+        sim.get_pose = lambda: (release.wait(5), {"x": 0.0, "y": 0.0, "theta": 0.0})[1]
+        nav = Navigator(sim, (2.5, 0.0), clock=lambda: sim.t)
+        worker = threading.Thread(target=nav.tick)
+        worker.start()
+        time.sleep(0.1)
+        t = time.monotonic()
+        self.assertEqual(nav.status()["state"], "running")
+        self.assertLess(time.monotonic() - t, 0.5)
+        release.set()
+        worker.join()
 
 
 if __name__ == "__main__":
